@@ -1,0 +1,14 @@
+dependencies {
+}
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/java']
+        }
+
+        resources {
+            srcDirs = ['src/java/resources']
+        }
+
+    }
+}

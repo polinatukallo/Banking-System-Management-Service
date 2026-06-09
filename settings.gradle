@@ -1,0 +1,27 @@
+rootProject.name = 'polinatukallo_template'
+
+include 'bank-system'
+include 'bank-system:core'
+include 'bank-system:dataAccess'
+include 'bank-system:services'
+include 'bank-system:presentation'
+include 'bank-system:app'
+
+include 'rates-service'
+include 'rates-service:domain'
+include 'rates-service:service'
+include 'rates-service:presentation'
+include 'rates-service:app'
+
+project(':bank-system').projectDir = file('bank-system')
+project(':bank-system:core').projectDir = file('bank-system/core')
+project(':bank-system:dataAccess').projectDir = file('bank-system/dataAccess')
+project(':bank-system:services').projectDir = file('bank-system/services')
+project(':bank-system:presentation').projectDir = file('bank-system/presentation')
+project(':bank-system:app').projectDir = file('bank-system/app')
+
+project(':rates-service').projectDir = file('rates-service')
+project(':rates-service:domain').projectDir = file('rates-service/domain')
+project(':rates-service:service').projectDir = file('rates-service/service')
+project(':rates-service:presentation').projectDir = file('rates-service/presentation')
+project(':rates-service:app').projectDir = file('rates-service/app')
