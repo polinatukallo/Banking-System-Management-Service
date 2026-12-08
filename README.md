@@ -1,82 +1,66 @@
 # Banking System Management Service
 
-Многомодульный банковский сервис с микросервисом курсов валют, построенный на Spring Boot 3 и Kafka. Реализует аутентификацию и метод-уровневую авторизацию (Spring Security), асинхронный обмен сообщениями между сервисами по двум паттернам (broadcast + request-reply), а также продакшен-настройки надёжности Kafka-продюсера.
+Banking System Management Service is a Java 21 project for managing bank accounts and transfers. It consists of a core banking API and a separate exchange-rate service. The banking API uses Spring Security for authentication and authorization, PostgreSQL for persistence, and Kafka to receive and request exchange rates.
 
-## Технологический стек
+## Technology stack
 
-| Слой | Технология |
-|---|---|
-| Язык / runtime | Java 21 |
-| Web / IoC | Spring Boot 3.2, Spring MVC |
-| Безопасность | Spring Security 6 (HTTP Basic, BCrypt, method-level `@PreAuthorize`) |
+| Area | Technologies |
+| --- | --- |
+| Language and runtime | Java 21 |
+| Web | Spring Boot 3.2, Spring MVC |
+| Security | Spring Security 6, HTTP Basic, BCrypt, method-level `@PreAuthorize` |
 | Persistence | Spring Data JPA, Hibernate 6, PostgreSQL 15 |
-| Messaging | Apache Kafka (KRaft), Spring Kafka, `ReplyingKafkaTemplate` |
-| Маппинг | MapStruct 1.5 (compile-time) |
-| API docs | OpenAPI 3 / Swagger UI (с BasicAuth) |
-| Сборка | Gradle 8 (multi-project) |
-| Контейнеризация | Docker, Docker Compose |
-| Тестирование | JUnit 5, Mockito |
+| Messaging | Apache Kafka in KRaft mode, Spring Kafka, `ReplyingKafkaTemplate` |
+| Mapping | MapStruct 1.5 |
+| API documentation | OpenAPI 3, Swagger UI with HTTP Basic authentication |
+| Build and infrastructure | Gradle 8, Docker, Docker Compose |
+| Testing | JUnit 5, Mockito |
 
-## Архитектура
+## Architecture
 
-Два независимых Spring Boot приложения, общающиеся через Kafka:
+The project contains two Spring Boot applications. `bank-system` runs on port 8080 and stores its data in PostgreSQL. `rates-service` runs on port 8081 and exchanges messages with the banking service through Kafka.
 
-```
-┌────────────────────┐       rates.updates (broadcast)        ┌────────────────────┐
-│                    │  ◀──────────────────────────────────── │                    │
-│   bank-system      │                                        │   rates-service    │
-│   (port 8080)      │       rates.requests / rates.replies   │   (port 8081)      │
-│                    │  ────────────────────────────────────▶ │                    │
-│                    │            (request-reply)             │                    │
-└────────┬───────────┘                                        └────────────────────┘
-         │
-         ▼
-   PostgreSQL
+```mermaid
+flowchart LR
+    Bank["bank-system (8080)"]
+    Rates["rates-service (8081)"]
+    DB["PostgreSQL"]
+    Bank --> DB
+    Bank -->|"rates.requests"| Rates
+    Rates -->|"rates.updates and rates.replies"| Bank
 ```
 
-### `bank-system` — основной сервис
+### `bank-system`
 
-Чистая многослойная архитектура (5 Gradle-модулей с явной направленностью зависимостей):
+| Gradle module | Responsibility |
+| --- | --- |
+| `app` | Spring Boot entry point and configuration for security, Kafka, and OpenAPI |
+| `presentation` | REST controllers, DTOs, and presentation-layer mapping |
+| `services` | Business logic, transaction boundaries, and `RatesCacheService` |
+| `dataAccess` | JPA entities, repositories, and entity mappers |
+| `core` | Domain models and exceptions |
 
-```
-app            — Spring Boot bootstrap, Security & Kafka config, OpenAPI
-presentation   — REST controllers, DTOs, MapStruct presentation-mapper
-services       — бизнес-логика, @Transactional, RatesCacheService
-dataAccess     — JPA entities, repositories, MapStruct entity-mappers
-core           — доменная модель и domain-исключения (без инфраструктурных зависимостей)
-```
+### `rates-service`
 
-### `rates-service` — микросервис курсов валют
+| Gradle module | Responsibility |
+| --- | --- |
+| `app` | Spring Boot entry point and scheduling configuration |
+| `presentation` | REST layer and global exception handling |
+| `service` | `RateGeneratorService` publishes rates and `RateRequestListener` handles incoming requests |
+| `domain` | `RateDTO` and domain exceptions |
 
-```
-app           — Spring Boot bootstrap, @EnableScheduling
-presentation  — REST + global exception handler
-service       — RateGeneratorService (publisher), RateRequestListener (replier)
-domain        — RateDTO, доменные исключения
-```
+## How it works
 
-## Ключевые технические решения
+### Authentication and authorization
 
-### Spring Security: аутентификация и метод-уровневая авторизация
+`JpaUserDetailsService` loads users from PostgreSQL and maps them to a custom `SecurityUser` that contains the user's UUID. `SecurityConfig` enables HTTP Basic authentication, BCrypt password hashing, and method-level authorization.
 
-- `JpaUserDetailsService` загружает пользователя из БД и оборачивает в кастомный `SecurityUser` с `UUID id` (используется в SpEL-выражениях для проверки владельца).
-- `SecurityConfig` включает `@EnableMethodSecurity`, HTTP Basic, BCrypt-хэширование паролей.
-- Авторизация на уровне методов через `@PreAuthorize` с SpEL-выражениями, проверяющими **роль** и **владельца ресурса** одновременно:
+`@PreAuthorize` checks roles or resource ownership as appropriate. For example, an account's transaction history is available to an administrator or the account owner. Administrators can manage users and view all accounts. Clients can access their own resources. Swagger UI supports HTTP Basic authentication for making API requests.
 
-  ```java
-  @PreAuthorize("hasRole('ADMIN') or @accountService.getAccountById(#a0).owner.id.toString() == principal.id")
-  public List<TransactionResponseDto> getHistory(@PathVariable UUID id, ...) { ... }
-  ```
+### Exchange rates over Kafka
 
-- Роли: `ROLE_ADMIN` (управление пользователями, просмотр всех счетов) и `ROLE_CLIENT` (доступ только к собственным ресурсам). Админ инициализируется через `CommandLineRunner` при первом запуске.
-- Swagger UI интегрирован с Basic Auth — авторизация прямо из UI документации.
-
-### Kafka: два паттерна обмена
-
-В `bank-system` реализован гибридный паттерн доступа к курсам валют:
-
-1. **Broadcast (rates.updates)** — `rates-service` каждые 10 секунд публикует все актуальные курсы. `bank-system` слушает топик и обновляет `ConcurrentHashMap`-кэш в памяти. Это горячий путь: при запросе свежий курс отдаётся из кэша без сетевого вызова.
-2. **Request-reply (rates.requests / rates.replies)** — если кэш холодный или устаревший (> 15 c), `RatesCacheService` использует `ReplyingKafkaTemplate.sendAndReceive(...)` и синхронно ждёт ответ. На стороне `rates-service` ответ возвращается через `@KafkaListener + @SendTo`.
+1. **Broadcast updates.** Every 10 seconds, `rates-service` publishes current rates to `rates.updates`. `bank-system` consumes those updates and refreshes an in-memory `ConcurrentHashMap` cache. Requests for a fresh rate can be served directly from the cache.
+2. **Request and reply.** If the requested rate is missing or more than 15 seconds old, `RatesCacheService` uses `ReplyingKafkaTemplate` to send a request to `rates.requests` and waits up to five seconds for a response. The rate service handles the request with `@KafkaListener` and sends its response to `rates.replies` using `@SendTo`.
 
 ```java
 ProducerRecord<String, String> record = new ProducerRecord<>("rates.requests", currency);
@@ -84,87 +68,55 @@ RequestReplyFuture<String, String, RateDTO> future = replyingTemplate.sendAndRec
 ConsumerRecord<String, RateDTO> response = future.get(5, TimeUnit.SECONDS);
 ```
 
-### Устранение fire-and-forget на стороне продюсера
+### Producer reliability
 
-В исходной реализации `kafkaTemplate.send(...)` вызывался без обработки `CompletableFuture` — сообщение могло потеряться без логирования. Заменено на `whenComplete`-callback с обработкой и успеха (с offset), и ошибок:
-
-```java
-kafkaTemplate.send(RATES_TOPIC, currency, rateInfo)
-    .whenComplete((result, ex) -> {
-        if (ex == null) log.info("Опубликован курс: {} = {} (offset={})", ...);
-        else log.error("Не удалось опубликовать курс {}={}: {}", ..., ex);
-    });
-```
-
-В `application.yml` rates-service настроены продакшен-параметры надёжности продюсера:
+`rates-service` attaches a `whenComplete` callback to the future returned by `KafkaTemplate.send(...)`. On success, it logs the published rate and the Kafka offset. On failure, it logs the exception. The producer uses `acks: all` for acknowledgments from in-sync replicas and enables idempotence to prevent duplicate writes caused by producer retries.
 
 ```yaml
 producer:
-  acks: all                      # подтверждение от всех ISR-реплик
+  acks: all
   retries: 5
   properties:
-    enable.idempotence: true     # exactly-once на стороне продюсера
+    enable.idempotence: true
     max.in.flight.requests.per.connection: 5
     delivery.timeout.ms: 30000
     request.timeout.ms: 10000
 ```
 
-### Транзакции и финансовая логика
+### Transactions and persistence
 
-- Все операции изменения счёта обёрнуты `@Transactional` (read-only флаг — для запросов).
-- Транзакции переводов учитывают комиссию: `0%` между своими счетами, `3%` другу из списка `friends`, `10%` остальным. Друзья загружаются явно через `findWithFriendsByUserId` — никаких `LazyInitializationException`.
-- Конверсия суммы в валюту (USD/EUR) происходит на лету через `RatesCacheService.getRate(currency)` и `BigDecimal` с `RoundingMode.HALF_UP`.
+- Account updates run inside `@Transactional` methods. Read operations use read-only transactions.
+- Transfer fees are **0%** between a user's own accounts, **3%** for transfers to friends, and **10%** for other recipients. The service loads the friends list explicitly through `findWithFriendsByUserId`.
+- Currency conversion uses rates from `RatesCacheService.getRate(currency)` and performs calculations with `BigDecimal` and `RoundingMode.HALF_UP`.
+- Repository methods use `@EntityGraph` to load related data such as friends, account owners, and transactions where needed, avoiding N+1 queries. MapStruct mappers convert between entities, domain objects, and API DTOs.
 
-### Оптимизация N+1
+## API features
 
-- `@EntityGraph(attributePaths = {...})` на репозиториях для жадной загрузки `friends`, `owner`, `transactions` одним запросом.
-- Чёткое разделение мапперов: `UserMapper`/`AccountMapper`/`TransactionMapper` для `Entity ⇄ Domain`, `PresentationMapper` для `Domain ⇄ DTO`.
+- **Users.** Admin-only registration, a `/me` profile endpoint, adding and removing friends, listing friends, and filtering users by gender or hair color.
+- **Accounts.** Open accounts, deposit and withdraw funds, transfer funds with fees, view transaction history, and view balances in a supported currency.
+- **Exchange rates.** The banking service receives published rates and looks up missing or stale rates through Kafka.
 
-## Функциональность API
+The OpenAPI specification documents operations and error responses through `@Operation` and `@ApiResponses`.
 
-- **Users** — регистрация (admin-only), профиль `/me`, друзья (add/remove/list), фильтрация по полу/цвету волос.
-- **Accounts** — открытие счёта, deposit/withdraw, transfer с комиссией, история транзакций, баланс в произвольной валюте.
-- **Rates** — внутренний микросервис, общающийся с банком только через Kafka.
+## Run locally
 
-Все endpoints защищены — авторизация по роли + владельцу ресурса. Описания и схемы ошибок размечены аннотациями OpenAPI (`@Operation`, `@ApiResponses`).
-
-## Запуск
+Install Java 21 and Docker with the Docker Compose plugin. From the repository root, start PostgreSQL and Kafka:
 
 ```bash
-# 1. Поднять инфраструктуру (PostgreSQL + Kafka в KRaft mode)
-cd docker && docker-compose up -d
+docker compose -f docker/docker-compose.yml up -d
+```
 
-# 2. Запустить rates-service
+From the repository root, start each application in its own terminal:
+
+```bash
 ./gradlew :rates-service:app:bootRun
+```
 
-# 3. Запустить bank-system
+```bash
 ./gradlew :bank-system:app:bootRun
 ```
 
-API:
+- Banking API documentation: [Swagger UI](http://localhost:8080/swagger-ui/index.html)
+- Exchange-rate service: [http://localhost:8081](http://localhost:8081)
 
-- `http://localhost:8080/swagger-ui/index.html` — Swagger UI с Basic Auth
-- `http://localhost:8081` — rates-service
-
-Учётка администратора по умолчанию: `admin` / `admin123` (создаётся `CommandLineRunner` при первом запуске).
-
-## Структура проекта
-
-```
-.
-├── bank-system/
-│   ├── app/           # Spring Boot bootstrap, Security, Kafka, OpenAPI
-│   ├── core/          # доменная модель
-│   ├── dataAccess/    # JPA, репозитории, entity-мапперы
-│   ├── services/      # бизнес-логика, RatesCacheService
-│   └── presentation/  # REST контроллеры, DTO
-├── rates-service/
-│   ├── app/           # Spring Boot bootstrap
-│   ├── domain/        # RateDTO
-│   ├── service/       # generator + request listener
-│   └── presentation/  # exception handler
-├── docker/
-│   └── docker-compose.yml
-├── build.gradle
-└── settings.gradle
-```
+On first startup, a `CommandLineRunner` creates the local demo administrator account. For local testing, sign in with username `admin` and password `admin123`.
